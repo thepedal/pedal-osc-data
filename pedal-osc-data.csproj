@@ -1,0 +1,61 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+
+    <!-- Mandatory deployment properties: ReBuzz needs only the .dll. -->
+    <DebugType>none</DebugType>
+    <DebugSymbols>false</DebugSymbols>
+    <GenerateDependencyFile>false</GenerateDependencyFile>
+    <NoWarn>MSB3277</NoWarn>   <!-- benign ReBuzz transitive version-conflict warnings -->
+
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <OutputType>Library</OutputType>
+    <AssemblyName>Pedal OSC Data.NET</AssemblyName>
+    <RootNamespace>WDE.PedalOscData</RootNamespace>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Optimize>true</Optimize>
+
+    <BuzzDir Condition="'$(BuzzDir)' == ''">C:\Program Files\ReBuzz</BuzzDir>
+    <!-- Control machines are typed MachineType.Generator with the CONTROL_MACHINE flag,
+         so they belong in the Generators gear folder. -->
+    <OutputPath>$(BuzzDir)\Gear\Generators</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+
+    <AssemblyTitle>Pedal OSC Data</AssemblyTitle>
+    <Company>WDE</Company>
+    <Product>Pedal OSC Data</Product>
+    <Description>Transport, tempo, beat/bar phase and machine parameters -> OSC, for ReBuzz</Description>
+    <Version>1.2.0</Version>
+
+    <!-- Shared source lives in the adjacent pedal-osc repo. Default layout:
+           ReBuzz_pedal_machines\Pedal OSC\pedalosc\OscEncoder.cs
+           ReBuzz_pedal_machines\Pedal OSC Data\pedaloscdata\   (this project)
+         Override with: dotnet build -p:PedalOscDir=<path-to-pedalosc> -->
+    <PedalOscDir Condition="'$(PedalOscDir)' == ''">$(MSBuildThisFileDirectory)..\..\Pedal OSC\pedalosc</PedalOscDir>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Reference Include="ReBuzz">
+      <HintPath>$(BuzzDir)\ReBuzz.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="BuzzGUI.Interfaces">
+      <HintPath>$(BuzzDir)\BuzzGUI.Interfaces.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+
+  <ItemGroup>
+    <!-- Single source of truth for the wire format: linked, not copied, so the two
+         machines can never drift out of protocol compatibility. -->
+    <Compile Include="$(PedalOscDir)\OscEncoder.cs" Link="Shared\OscEncoder.cs" />
+  </ItemGroup>
+
+  <Target Name="CheckSharedSources" BeforeTargets="CoreCompile">
+    <Error Condition="!Exists('$(PedalOscDir)\OscEncoder.cs')"
+           Text="OscEncoder.cs not found at $(PedalOscDir). This project links shared source from the pedal-osc repo, which is expected to sit adjacent to this one. Clone https://github.com/thepedal/pedal-osc alongside, or build with -p:PedalOscDir=&lt;path&gt;." />
+  </Target>
+</Project>
