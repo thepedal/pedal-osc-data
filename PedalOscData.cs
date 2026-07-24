@@ -1,6 +1,5 @@
 using System;
 using System.Collections.Generic;
-using System.Net.Sockets;
 using System.Text;
 using System.Threading;
 using Buzz.MachineInterface;   // IBuzzMachine, IBuzzMachineHost, MachineDecl, ParameterDecl,
@@ -24,8 +23,6 @@ namespace WDE.PedalOscData
     public class PedalOscDataMachine : IBuzzMachine, IDisposable
     {
         // ---- wire config (compile-time for now; matches the Pedal OSC effect) ----
-        const string DestHost   = "127.0.0.1";
-        const int    DestPort   = 9000;
         const int    SendHz     = 125;
         const float  SchemaVersion = 2f;
 
@@ -54,6 +51,28 @@ namespace WDE.PedalOscData
         [ParameterDecl(Name = "Params", Description = "How many global parameters to export, starting at First Param.",
                        MinValue = 0, MaxValue = MaxExports, DefValue = 0)]
         public int ParamCount { get; set; } = 0;
+
+        // ---- destination (parameter-driven; persists with the song; see OscConfig.cs) ----
+
+        [ParameterDecl(Name = "Dst IP 1", Description = "Destination IP octet 1 (0 = loopback).",
+                       MinValue = 0, MaxValue = 254, DefValue = 0)]
+        public int DstIp1 { get; set; } = 0;
+
+        [ParameterDecl(Name = "Dst IP 2", Description = "Destination IP octet 2.",
+                       MinValue = 0, MaxValue = 254, DefValue = 0)]
+        public int DstIp2 { get; set; } = 0;
+
+        [ParameterDecl(Name = "Dst IP 3", Description = "Destination IP octet 3.",
+                       MinValue = 0, MaxValue = 254, DefValue = 0)]
+        public int DstIp3 { get; set; } = 0;
+
+        [ParameterDecl(Name = "Dst IP 4", Description = "Destination IP octet 4.",
+                       MinValue = 0, MaxValue = 254, DefValue = 0)]
+        public int DstIp4 { get; set; } = 0;
+
+        [ParameterDecl(Name = "Port +", Description = "Destination port offset from 9000.",
+                       MinValue = 0, MaxValue = 127, DefValue = 0)]
+        public int PortOffset { get; set; } = 0;
 
         // ------------------------------------------------------------------
         // Transport frame. Published by the audio thread (Work), consumed by the sender.
@@ -113,14 +132,11 @@ namespace WDE.PedalOscData
 
         Thread? _sender;
         volatile bool _running;
-        UdpClient? _udp;
+        readonly OscSender _osc = new OscSender();
 
         public PedalOscDataMachine(IBuzzMachineHost host)
         {
             this.host = host;
-
-            _udp = new UdpClient();
-            _udp.Connect(DestHost, DestPort);
 
             _running = true;
             _sender = new Thread(SenderLoop) { IsBackground = true, Name = "PedalOscDataSender" };
@@ -189,8 +205,8 @@ namespace WDE.PedalOscData
 
             while (_running)
             {
-                UdpClient? udp = _udp;
-                if (udp == null) break;
+                _osc.Retarget(OscEndpoint.Host(DstIp1, DstIp2, DstIp3, DstIp4),
+                              OscEndpoint.Port(PortOffset));
 
                 // Re-resolve on config change, and re-check periodically (~every 2s) so a
                 // machine added, removed or renamed in the song is picked up.
@@ -231,12 +247,8 @@ namespace WDE.PedalOscData
                     catch { /* machine removed mid-poll; next resolve will drop it */ }
                 }
 
-                try
-                {
-                    byte[] pkt = OscEncoder.EncodeBundle(msgs.ToArray());
-                    udp.Send(pkt, pkt.Length);
-                }
-                catch { /* transient send errors must not kill the thread */ }
+                byte[] pkt = OscEncoder.EncodeBundle(msgs.ToArray());
+                _osc.Send(pkt, pkt.Length);
 
                 Thread.Sleep(periodMs);
             }
@@ -444,8 +456,7 @@ namespace WDE.PedalOscData
         {
             _running = false;
             try { _sender?.Join(200); } catch { }
-            try { _udp?.Close(); }      catch { }
-            _udp = null;
+            _osc.Dispose();
             _exports = Array.Empty<Export>();
         }
     }

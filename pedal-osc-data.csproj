@@ -28,7 +28,7 @@
     <Company>WDE</Company>
     <Product>Pedal OSC Data</Product>
     <Description>Transport, tempo, beat/bar phase and machine parameters -> OSC, for ReBuzz</Description>
-    <Version>1.2.0</Version>
+    <Version>1.3.0</Version>
 
     <!-- Shared source lives in the adjacent pedal-osc repo. Default layout:
            ReBuzz_pedal_machines\Pedal OSC\pedalosc\OscEncoder.cs
@@ -52,9 +52,12 @@
     <!-- Single source of truth for the wire format: linked, not copied, so the two
          machines can never drift out of protocol compatibility. -->
     <Compile Include="$(PedalOscDir)\OscEncoder.cs" Link="Shared\OscEncoder.cs" />
+    <Compile Include="$(PedalOscDir)\OscConfig.cs" Link="Shared\OscConfig.cs" />
   </ItemGroup>
 
   <Target Name="CheckSharedSources" BeforeTargets="CoreCompile">
+    <Error Condition="!Exists('$(PedalOscDir)\OscConfig.cs')"
+           Text="OscConfig.cs not found at $(PedalOscDir). See below." />
     <Error Condition="!Exists('$(PedalOscDir)\OscEncoder.cs')"
            Text="OscEncoder.cs not found at $(PedalOscDir). This project links shared source from the pedal-osc repo, which is expected to sit adjacent to this one. Clone https://github.com/thepedal/pedal-osc alongside, or build with -p:PedalOscDir=&lt;path&gt;." />
   </Target>

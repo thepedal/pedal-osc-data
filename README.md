@@ -70,6 +70,11 @@ Resolve failures are reported there too, rather than being swallowed.
 The 16-parameter cap keeps the bundle inside a single IP frame (worst case
 measured at 1132 bytes against a ~1400-byte limit).
 
+**Destination** is set by five more parameters, shared with pedal-osc: **Dst IP
+1–4** (octets; all zero = loopback) and **Port +** (offset from 9000). It saves
+with the song and is editable live. Point both machines at the same address to
+drive one receiver.
+
 ## Build & deploy
 
 Requires the .NET 10 SDK and a ReBuzz install providing `ReBuzz.dll` +
@@ -105,7 +110,7 @@ a newly added machine.
 ```bash
 cd receiver
 pip install -r requirements.txt
-python oscdump.py
+python oscdump.py   # binds 0.0.0.0 by default, so LAN senders are received
 ```
 
 `oscdump.py` lists every OSC address arriving, with live values — which is what
