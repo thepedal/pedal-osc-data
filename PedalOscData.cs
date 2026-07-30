@@ -1,73 +1,65 @@
-// PedalOscData.cs — part of Pedal OSC Data
-// Copyright (C) 2026 thepedal
-//
-// This program is free software: you can redistribute it and/or modify it under
-// the terms of the GNU General Public License as published by the Free Software
-// Foundation, either version 3 of the License, or (at your option) any later
-// version.
-//
-// This program is distributed in the hope that it will be useful, but WITHOUT ANY
-// WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
-// PARTICULAR PURPOSE. See the GNU General Public License for more details.
-//
-// You should have received a copy of the GNU General Public License along with
-// this program. If not, see <https://www.gnu.org/licenses/>.
-
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Text;
 using System.Threading;
-using Buzz.MachineInterface;   // IBuzzMachine, IBuzzMachineHost, MachineDecl, ParameterDecl,
-                               // MasterInfo   (WorkModes/Sample not needed - control machine)
-using BuzzGUI.Interfaces;      // IBuzz, ISong, IMachine, IParameter, IParameterGroup,
-                               // ParameterGroupType
-using WDE.PedalOsc;            // OscEncoder - linked from the adjacent pedal-osc repo.
-                               // The file declares its own namespace (WDE.PedalOsc), which
-                               // wins over this project's RootNamespace, hence this using.
+using Buzz.MachineInterface;   // IBuzzMachine, IBuzzMachineHost, MachineDecl, ParameterDecl, MasterInfo
+using BuzzGUI.Interfaces;      // IBuzz, ISong, IMachine, IParameter, IParameterGroup, ParameterGroupType,
+                               // IMachineGUI, IMachineGUIFactory, IMachineGUIHost
+using WDE.PedalOsc;            // OscEncoder / OscSender / OscEndpoint - linked from the adjacent pedal-osc repo.
 
 namespace WDE.PedalOscData
 {
     /// <summary>
-    /// Control machine ("void Work()" = WorkFunctionTypes.Control) that exports song-global
-    /// state over OSC: transport, tempo, beat/bar phase, and the parameter values of a chosen
-    /// machine. Companion to the Pedal OSC effect, which exports per-instance audio levels.
-    /// Both send to the same UDP endpoint; the receiver merges them by address.
+    /// GUI factory. ReBuzz discovers this by reflection over the assembly (no MachineDecl reference
+    /// needed) and calls CreateGUI when the machine's parameter window is opened. Pattern lifted
+    /// verbatim from Pedal Patcher (PedalPatcher.CMachineGUIFactory).
+    /// </summary>
+    public class PedalOscDataGUIFactory : IMachineGUIFactory
+    {
+        public IMachineGUI CreateGUI(IMachineGUIHost host) { return new GUI(); }
+    }
+
+    /// <summary>
+    /// Control machine ("void Work()") that exports song-global state over OSC: transport, tempo,
+    /// beat/bar phase, and the parameter values of a chosen SET of machines. Companion to the Pedal
+    /// OSC effect, which exports per-instance audio levels. Both send to the same UDP endpoint; the
+    /// receiver merges them by address.
+    ///
+    /// v2.0 change: the single (Machine, First Param, Params) parameter triple of v1.3 is replaced
+    /// by a name-keyed selection of up to 16 machines with an arbitrary subset of each machine's
+    /// global parameters, edited in the settings window (GUI.xaml) and persisted in MachineState.
+    /// The binding constraint remains the ~1400-byte MTU, so the real gate is the measured bundle
+    /// size, not a parameter count.
     /// </summary>
     [MachineDecl(Name = "Pedal OSC Data", ShortName = "OSCData", Author = "WDE",
                  InputCount = 0, OutputCount = 0)]
     public class PedalOscDataMachine : IBuzzMachine, IDisposable
     {
-        // ---- wire config (compile-time for now; matches the Pedal OSC effect) ----
-        const int    SendHz     = 125;
+        // ---- wire config (compile-time; matches the Pedal OSC effect) ----
+        const int    SendHz        = 125;
         const float  SchemaVersion = 2f;
 
         const string AddrVersion = "/rebuzz/v";
         const string SongPrefix  = "/rebuzz/song/";
         const string ParamPrefix = "/rebuzz/param/";
 
-        // Keep the bundle inside a single IP frame (~1400 bytes). Song block is ~200 bytes;
-        // each exported parameter costs roughly 40-60 bytes depending on name length.
-        const int MaxExports = 16;
+        // The bundle must fit one IP frame. Worst case measured at 1132 bytes in v1.x; keep a hair
+        // of headroom under the ~1400 MTU. Resolve trims to fit; the GUI meter warns before here.
+        const int SafeBundleBytes = 1400;
 
-        // ---- parameters (>= 1 required or the machine fails to load; see Build 11.1) ----
+        // UI affordance the user asked for. The byte budget usually bites first, but a hard machine
+        // cap keeps the settings window honest.
+        public const int MaxMachines = 16;
+
+        // ---- parameters (>= 1 required or the machine fails to load; Build 11.1) ----
+        // Selection is NOT a parameter any more (it is structured + GUI-edited -> MachineState,
+        // Build 14.3 case 3). Only Beats/Bar and the destination stay as parameters, precisely
+        // because they are the values that benefit from live, GUI-less editing (Build 14.1).
 
         [ParameterDecl(Name = "Beats/Bar", Description = "Beats per bar, for the bar-phase output.",
                        MinValue = 1, MaxValue = 16, DefValue = 4)]
         public int BeatsPerBar { get; set; } = 4;
-
-        [ParameterDecl(Name = "Machine", Description = "Which machine to export parameters from (1-based; 0 = none).",
-                       MinValue = 0, MaxValue = 127, DefValue = 0)]
-        public int MachineIndex { get; set; } = 0;
-
-        [ParameterDecl(Name = "First Param", Description = "Index of the first global parameter to export (0-based).",
-                       MinValue = 0, MaxValue = 127, DefValue = 0)]
-        public int FirstParam { get; set; } = 0;
-
-        [ParameterDecl(Name = "Params", Description = "How many global parameters to export, starting at First Param.",
-                       MinValue = 0, MaxValue = MaxExports, DefValue = 0)]
-        public int ParamCount { get; set; } = 0;
-
-        // ---- destination (parameter-driven; persists with the song; see OscConfig.cs) ----
 
         [ParameterDecl(Name = "Dst IP 1", Description = "Destination IP octet 1 (0 = loopback).",
                        MinValue = 0, MaxValue = 254, DefValue = 0)]
@@ -90,9 +82,8 @@ namespace WDE.PedalOscData
         public int PortOffset { get; set; } = 0;
 
         // ------------------------------------------------------------------
-        // Transport frame. Published by the audio thread (Work), consumed by the sender.
-        // Same 4-slot lock-free ring as the Pedal OSC effect: pre-allocated, no locks,
-        // and a whole frame stays internally consistent across the handoff.
+        // Transport frame ring - unchanged from v1.3. Published by the audio thread (Work),
+        // consumed by the sender. Pre-allocated, lock-free, whole frame stays consistent.
         // ------------------------------------------------------------------
         struct TransportFrame
         {
@@ -108,46 +99,51 @@ namespace WDE.PedalOscData
         volatile int _newest = 0;
 
         // ------------------------------------------------------------------
-        // Resolved parameter exports.
+        // Selection model.
         //
-        // COLD PATH (sender thread): walking Song.Machines / IMachine.ParameterGroups
-        // ALLOCATES on every access - both are LINQ projections rebuilt per call - so it must
-        // never happen on the audio thread. Resolved here at low rate and cached.
-        //
-        // HOT PATH (sender thread): IParameter.GetValue(track) reads a ConcurrentDictionary,
-        // so it is cheap and thread-safe. Only cached references are touched per send.
+        // The AUTHORITATIVE selection is a name-keyed list (machine name -> chosen param names),
+        // edited on the UI thread and published to the sender thread by a volatile snapshot swap -
+        // the same publication discipline the exports and name arrays already use. Index keying was
+        // rejected: Song.Machines order is not stable across save/load or add/remove, so a persisted
+        // index-keyed list would silently point at the wrong machines after any reorder.
+        // ------------------------------------------------------------------
+        sealed class SelEntry
+        {
+            public string Machine = "";
+            public string[] Params = Array.Empty<string>();
+        }
+
+        // Immutable snapshot; swapped wholesale. Readers (sender thread) always see a complete array.
+        volatile SelEntry[] _selection = Array.Empty<SelEntry>();
+        volatile int _selectionEpoch = 0;   // bumped on every edit and on load
+
+        // ------------------------------------------------------------------
+        // Resolved exports (sender thread builds; hot path reads cached refs).
         // ------------------------------------------------------------------
         sealed class Export
         {
             public IParameter Param = null!;
             public string Address = "";
             public float Min;
-            public float Span;      // MaxValue - MinValue, pre-divided guard applied
+            public float Span;
         }
 
         volatile Export[] _exports = Array.Empty<Export>();
 
-        // Snapshot of song machine names, index-aligned to the Machine parameter (1-based).
-        // Rebuilt on the sender thread during resolve; read by DescribeValue on the UI
-        // thread. Volatile reference swap, so readers always see a complete array.
-        volatile string[] _machineNames = Array.Empty<string>();
-
-        // Global parameter names of the currently selected machine, for DescribeValue on
-        // the First Param parameter. Same publication rule.
-        volatile string[] _paramNames = Array.Empty<string>();
-
-        int _resolvedMachine = -1;      // config the current _exports were built for
-        int _resolvedFirst = -1;
-        int _resolvedCount = -1;
+        int _resolvedEpoch = -1;
         int _resolveTickCounter = 0;
-        string _lastLoggedList = "";    // avoid spamming the Debug Console
-        string _lastLoggedParams = "";
+        volatile int _lastBundleBytes = 0;     // measured size of the last built bundle (for the GUI)
+        volatile int _droppedToFit = 0;        // params trimmed by the byte cap at last resolve
+        string _lastLoggedList = "";
 
         readonly IBuzzMachineHost host;
 
         Thread? _sender;
         volatile bool _running;
         readonly OscSender _osc = new OscSender();
+
+        // MachineState restore is deferred to ImportFinished (graph not assembled at setter time).
+        byte[]? _pendingLoad;
 
         public PedalOscDataMachine(IBuzzMachineHost host)
         {
@@ -158,28 +154,20 @@ namespace WDE.PedalOscData
             _sender.Start();
         }
 
-        // ------------------------------------------------------------------
-        // AUDIO THREAD. Control machines are ticked first (Core 8) and ControlWork() is
-        // called per chunk with valid MasterInfo. This does transport maths only - no
-        // allocation, no locks, no I/O, and deliberately no parameter enumeration.
-        // ------------------------------------------------------------------
+        // ==================================================================
+        // AUDIO THREAD - unchanged from v1.3. Transport maths only: no allocation, no locks, no I/O,
+        // no parameter enumeration.
+        // ==================================================================
         public void Work()
         {
             float beatPhase = 0f, barPhase = 0f, bpm = 0f, playing = 0f;
             int beatsPerBar = BeatsPerBar < 1 ? 1 : BeatsPerBar;
 
-            // MasterInfo is only valid inside Work and parameter setters. ReBuzz refreshes it
-            // before each Work batch (WorkManager.UpdateMasterAndSubTickInfoToHost).
             MasterInfo mi = host.MasterInfo;
             if (mi != null && mi.TicksPerBeat > 0 && mi.SamplesPerTick > 0)
             {
                 bpm = mi.BeatsPerMin;
 
-                // Absolute tick. Every getter on this path is a plain field read
-                // (MachineCore.Graph, SongCore.Buzz, ReBuzzCore.Song, SongCore.PlayPosition),
-                // so it is cheap and audio-thread safe. NOT everything on this graph is -
-                // Song.Machines and IMachine.ParameterGroups both allocate. Do not add reads
-                // here without checking the implementation first.
                 int tick = 0;
                 IBuzz? buzz = host.Machine?.Graph?.Buzz;
                 if (buzz != null)
@@ -206,38 +194,31 @@ namespace WDE.PedalOscData
             _slots[next].Bpm         = bpm;
             _slots[next].Playing     = playing;
             _slots[next].BeatsPerBar = beatsPerBar;
-            _newest = next;                       // volatile write publishes the slot
+            _newest = next;
         }
 
-        // ------------------------------------------------------------------
-        // SENDER THREAD. Re-resolves exports when the config changes, polls cached
-        // parameter refs, builds one bundle, sends one packet. All I/O lives here.
-        // ------------------------------------------------------------------
+        // ==================================================================
+        // SENDER THREAD. Re-resolves on selection change (epoch) and periodically (~2s), polls cached
+        // refs, builds one bundle, sends one packet. All I/O here.
+        // ==================================================================
         void SenderLoop()
         {
             int periodMs = Math.Max(1, 1000 / SendHz);
-            var msgs = new List<(string, float)>(8 + MaxExports);
+            var msgs = new List<(string, float)>(8 + 64);
 
             while (_running)
             {
                 _osc.Retarget(OscEndpoint.Host(DstIp1, DstIp2, DstIp3, DstIp4),
                               OscEndpoint.Port(PortOffset));
 
-                // Re-resolve on config change, and re-check periodically (~every 2s) so a
-                // machine added, removed or renamed in the song is picked up.
-                int wantMachine = MachineIndex;
-                int wantFirst = FirstParam;
-                int wantCount = ParamCount;
-                bool configChanged = wantMachine != _resolvedMachine
-                                  || wantFirst != _resolvedFirst
-                                  || wantCount != _resolvedCount;
-                if (configChanged || (++_resolveTickCounter * periodMs) >= 2000)
+                int epoch = _selectionEpoch;
+                if (epoch != _resolvedEpoch || (++_resolveTickCounter * periodMs) >= 2000)
                 {
                     _resolveTickCounter = 0;
-                    ResolveExports(wantMachine, wantFirst, wantCount);
+                    ResolveSelection(epoch);
                 }
 
-                TransportFrame f = _slots[_newest];   // volatile read, then one struct copy
+                TransportFrame f = _slots[_newest];
 
                 msgs.Clear();
                 msgs.Add((AddrVersion, SchemaVersion));
@@ -247,19 +228,17 @@ namespace WDE.PedalOscData
                 msgs.Add((SongPrefix + "playing", f.Playing));
                 msgs.Add((SongPrefix + "beatsperbar", f.BeatsPerBar));
 
-                Export[] exports = _exports;          // volatile read of the cached set
+                Export[] exports = _exports;
                 for (int i = 0; i < exports.Length; i++)
                 {
                     try
                     {
-                        // Hot path: ConcurrentDictionary read. Cheap and thread-safe.
-                        int raw = exports[i].Param.GetValue(0);
+                        int raw = exports[i].Param.GetValue(0);   // hot: ConcurrentDictionary read
                         float norm = (raw - exports[i].Min) / exports[i].Span;
-                        if (norm < 0f) norm = 0f;
-                        else if (norm > 1f) norm = 1f;
+                        if (norm < 0f) norm = 0f; else if (norm > 1f) norm = 1f;
                         msgs.Add((exports[i].Address, norm));
                     }
-                    catch { /* machine removed mid-poll; next resolve will drop it */ }
+                    catch { /* machine removed mid-poll; next resolve drops it */ }
                 }
 
                 byte[] pkt = OscEncoder.EncodeBundle(msgs.ToArray());
@@ -269,144 +248,355 @@ namespace WDE.PedalOscData
             }
         }
 
-        /// <summary>
-        /// COLD PATH - sender thread only, never the audio thread. Song.Machines and
-        /// IMachine.ParameterGroups are LINQ projections that allocate a fresh collection on
-        /// every access, so this is done at ~0.5 Hz and the results cached.
-        /// </summary>
-        void ResolveExports(int machineIndex, int firstParam, int count)
+        // ==================================================================
+        // COLD PATH - sender thread only. Walks up to 16 machines' ParameterGroups (each allocates),
+        // so it runs at ~0.5 Hz and caches. Resolves the name-keyed selection against the live graph,
+        // builds addresses, and trims from the end until the encoded bundle fits SafeBundleBytes.
+        // ==================================================================
+        void ResolveSelection(int epoch)
         {
-            _resolvedMachine = machineIndex;
-            _resolvedFirst = firstParam;
-            _resolvedCount = count;
+            _resolvedEpoch = epoch;
 
             try
             {
                 ISong? song = host.Machine?.Graph?.Buzz?.Song;
-                if (song == null) { _exports = Array.Empty<Export>(); return; }
-
-                var machines = song.Machines;                 // allocates - cold path only
-
-                // Refresh the name snapshot used by DescribeValue and the console dump.
-                var names = new string[machines.Count];
-                for (int i = 0; i < machines.Count; i++) names[i] = machines[i].Name;
-                _machineNames = names;
-                LogMachineList(names, machineIndex);
-
-                if (machineIndex < 1 || machineIndex > machines.Count)
+                SelEntry[] sel = _selection;
+                if (song == null || sel.Length == 0)
                 {
-                    _paramNames = Array.Empty<string>();
                     _exports = Array.Empty<Export>();
+                    _lastBundleBytes = MeasureBundle(Array.Empty<string>());
+                    _droppedToFit = 0;
                     return;
                 }
 
-                IMachine target = machines[machineIndex - 1]; // parameter is 1-based
-                string mName = Sanitise(target.Name);
+                var machines = song.Machines;              // allocates - cold path only
 
-                IParameterGroup? global = null;
-                foreach (var g in target.ParameterGroups)     // allocates - cold path only
+                // Index machines by name for O(1) lookup. Names are unique in Buzz.
+                var byName = new Dictionary<string, IMachine>(machines.Count, StringComparer.Ordinal);
+                for (int i = 0; i < machines.Count; i++) byName[machines[i].Name] = machines[i];
+
+                var addrSeen = new HashSet<string>(StringComparer.Ordinal);
+                var built = new List<Export>();
+
+                foreach (SelEntry e in sel)
                 {
-                    if (g.Type == ParameterGroupType.Global) { global = g; break; }
-                }
-                if (global == null)
-                {
-                    _paramNames = Array.Empty<string>();
-                    _exports = Array.Empty<Export>();
-                    return;
-                }
+                    if (!byName.TryGetValue(e.Machine, out IMachine? target) || target == null)
+                        continue;                          // machine gone since save - skip
 
-                // Snapshot every global parameter name so the whole list is visible in the
-                // console and on the First Param dial - the export window is only ever a
-                // slice of this, and the slice is the thing that has been catching us out.
-                var all = global.Parameters;
-                var pNames = new string[all.Count];
-                for (int i = 0; i < all.Count; i++) pNames[i] = all[i].Name;
-                _paramNames = pNames;
-                LogParamList(target.Name, pNames, firstParam, count);
+                    IParameterGroup? global = null;
+                    foreach (var g in target.ParameterGroups)   // allocates - cold path only
+                        if (g.Type == ParameterGroupType.Global) { global = g; break; }
+                    if (global == null) continue;
 
-                if (count < 1)
-                {
-                    _exports = Array.Empty<Export>();
-                    return;
-                }
+                    string mName = Sanitise(target.Name);
 
-                var list = new List<Export>(count);
-                var seen = new HashSet<string>();
-                for (int i = firstParam; i < all.Count; i++)
-                {
-                    if (list.Count >= count || list.Count >= MaxExports) break;
+                    // Resolve chosen params by name against this machine's global group.
+                    var pByName = new Dictionary<string, IParameter>(StringComparer.Ordinal);
+                    foreach (var p in global.Parameters)
+                        if (!pByName.ContainsKey(p.Name)) pByName[p.Name] = p;
 
-                    IParameter p = all[i];
-                    if (p.Type == ParameterType.Internal) continue;
-
-                    float span = p.MaxValue - p.MinValue;
-                    if (span <= 0f) continue;                // degenerate range - skip
-
-                    // Disambiguate duplicate parameter names so addresses stay unique.
-                    string baseName = Sanitise(p.Name);
-                    string name = baseName;
-                    int suffix = 2;
-                    while (!seen.Add(name)) name = baseName + "_" + suffix++;
-
-                    list.Add(new Export
+                    foreach (string pn in e.Params)
                     {
-                        Param = p,
-                        Address = ParamPrefix + mName + "/" + name,
-                        Min = p.MinValue,
-                        Span = span,
-                    });
+                        if (!pByName.TryGetValue(pn, out IParameter? p) || p == null) continue;
+                        if (p.Type == ParameterType.Internal) continue;
+
+                        float span = p.MaxValue - p.MinValue;
+                        if (span <= 0f) continue;
+
+                        string baseName = Sanitise(p.Name);
+                        string name = baseName;
+                        string addr = ParamPrefix + mName + "/" + name;
+                        int suffix = 2;
+                        while (!addrSeen.Add(addr))         // keep addresses globally unique
+                        {
+                            name = baseName + "_" + suffix++;
+                            addr = ParamPrefix + mName + "/" + name;
+                        }
+
+                        built.Add(new Export { Param = p, Address = addr, Min = p.MinValue, Span = span });
+                    }
                 }
 
-                _exports = list.ToArray();
+                // Trim from the end until the whole bundle fits one frame. Continuous values self-heal
+                // under last-writer-wins, but we keep the single-bundle-per-frame invariant here and
+                // let the GUI meter stop the user before it ever comes to trimming.
+                int dropped = 0;
+                var addrs = new List<string>(built.Count);
+                foreach (var e in built) addrs.Add(e.Address);
+                while (built.Count > 0 && MeasureBundle(addrs) > SafeBundleBytes)
+                {
+                    built.RemoveAt(built.Count - 1);
+                    addrs.RemoveAt(addrs.Count - 1);
+                    dropped++;
+                }
+
+                _exports = built.ToArray();
+                _lastBundleBytes = MeasureBundle(addrs);
+                _droppedToFit = dropped;
+                LogOnce(ref _lastLoggedList,
+                    $"Pedal OSC Data - exporting {built.Count} params from {sel.Length} machine(s), "
+                    + $"{_lastBundleBytes}/{SafeBundleBytes} bytes"
+                    + (dropped > 0 ? $" ({dropped} dropped to fit)" : ""));
             }
-            catch (Exception e)
+            catch (Exception ex)
             {
-                // Previously swallowed silently, which hid real failures. Report once.
                 _exports = Array.Empty<Export>();
-                _resolvedMachine = -1;
-                LogOnce(ref _lastLoggedParams, "Pedal OSC Data - resolve failed: " + e.Message);
+                LogOnce(ref _lastLoggedList, "Pedal OSC Data - resolve failed: " + ex.Message);
             }
         }
 
-        /// <summary>
-        /// Write the machine list to the ReBuzz Debug Console (Ctrl+D) when it changes, so the
-        /// index the Machine parameter expects is discoverable. Song.Machines order is not
-        /// otherwise visible anywhere in the UI.
-        /// </summary>
-        void LogMachineList(string[] names, int selected)
+        // Exact bundle size via the canonical encoder (drift-proof). song block + the given param
+        // addresses, dummy values. Cheap enough for 0.5 Hz resolve and UI-rate metering.
+        int MeasureBundle(IReadOnlyList<string> paramAddrs)
         {
-            var sb = new StringBuilder();
-            sb.Append("Pedal OSC Data - machines in song: ");
-            for (int i = 0; i < names.Length; i++)
+            var probe = new List<(string, float)>(6 + paramAddrs.Count)
             {
-                if (i > 0) sb.Append(", ");
-                sb.Append(i + 1).Append('=').Append(names[i]);
-                if (i + 1 == selected) sb.Append(" <-- selected");
-            }
-            LogOnce(ref _lastLoggedList, sb.ToString());
+                (AddrVersion, SchemaVersion),
+                (SongPrefix + "beat", 0f),
+                (SongPrefix + "bar", 0f),
+                (SongPrefix + "bpm", 0f),
+                (SongPrefix + "playing", 0f),
+                (SongPrefix + "beatsperbar", 0f),
+            };
+            for (int i = 0; i < paramAddrs.Count; i++) probe.Add((paramAddrs[i], 0f));
+            try { return OscEncoder.EncodeBundle(probe.ToArray()).Length; }
+            catch { return 0; }
         }
 
-        /// <summary>
-        /// Write the selected machine's global parameter list with indices, marking the export
-        /// window. This is what tells you the index to put in First Param.
-        /// </summary>
-        void LogParamList(string machineName, string[] pNames, int first, int count)
+        // ==================================================================
+        // GUI-facing API. All called on the UI thread. Reads walk the live graph directly (the GUI is
+        // not the audio thread, so cold walks are fine); writes rebuild the selection snapshot and
+        // bump the epoch so the sender re-resolves.
+        // ==================================================================
+
+        public int MaxBundleBytesPublic => SafeBundleBytes;
+        public int LastBundleBytes => _lastBundleBytes;
+        public int DroppedToFit => _droppedToFit;
+
+        /// <summary>All machine names in song order, excluding this machine itself.</summary>
+        public string[] GetSongMachineNames()
         {
-            var sb = new StringBuilder();
-            sb.Append("Pedal OSC Data - ").Append(machineName)
-              .Append(" globals (").Append(pNames.Length).Append("): ");
-            for (int i = 0; i < pNames.Length; i++)
+            try
             {
-                if (i > 0) sb.Append(", ");
-                bool inWindow = count > 0 && i >= first && i < first + count;
-                if (inWindow) sb.Append('[');
-                sb.Append(i).Append('=').Append(pNames[i]);
-                if (inWindow) sb.Append(']');
+                ISong? song = host.Machine?.Graph?.Buzz?.Song;
+                string? self = host.Machine?.Name;
+                if (song == null) return Array.Empty<string>();
+                var ms = song.Machines;
+                var list = new List<string>(ms.Count);
+                foreach (var m in ms) if (m.Name != self) list.Add(m.Name);
+                return list.ToArray();
             }
-            sb.Append("   ([] = exported)");
-            LogOnce(ref _lastLoggedParams, sb.ToString());
+            catch { return Array.Empty<string>(); }
         }
 
+        /// <summary>Exportable global parameter names of a machine (Internal / zero-span excluded).</summary>
+        public string[] GetGlobalParamNames(string machineName)
+        {
+            try
+            {
+                ISong? song = host.Machine?.Graph?.Buzz?.Song;
+                if (song == null) return Array.Empty<string>();
+                foreach (var m in song.Machines)
+                {
+                    if (m.Name != machineName) continue;
+                    foreach (var g in m.ParameterGroups)
+                    {
+                        if (g.Type != ParameterGroupType.Global) continue;
+                        var list = new List<string>(g.Parameters.Count);
+                        foreach (var p in g.Parameters)
+                        {
+                            if (p.Type == ParameterType.Internal) continue;
+                            if (p.MaxValue - p.MinValue <= 0) continue;
+                            list.Add(p.Name);
+                        }
+                        return list.ToArray();
+                    }
+                }
+            }
+            catch { }
+            return Array.Empty<string>();
+        }
+
+        public bool IsMachineIncluded(string machineName)
+        {
+            foreach (var e in _selection) if (e.Machine == machineName) return true;
+            return false;
+        }
+
+        public int SelectedMachineCount => _selection.Length;
+
+        public int SelectedParamCount
+        {
+            get { int n = 0; foreach (var e in _selection) n += e.Params.Length; return n; }
+        }
+
+        public string[] GetSelectedParams(string machineName)
+        {
+            foreach (var e in _selection)
+                if (e.Machine == machineName) return (string[])e.Params.Clone();
+            return Array.Empty<string>();
+        }
+
+        public bool IsParamSelected(string machineName, string paramName)
+        {
+            foreach (var e in _selection)
+                if (e.Machine == machineName)
+                    foreach (var p in e.Params) if (p == paramName) return true;
+            return false;
+        }
+
+        /// <summary>Estimate the bundle size for the CURRENT selection (address math only, no graph
+        /// walk) so the meter can update live as boxes are ticked - even before the next resolve.</summary>
+        public int EstimateBundleBytes()
+        {
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            var addrs = new List<string>();
+            foreach (var e in _selection)
+            {
+                string mName = Sanitise(e.Machine);
+                foreach (var pn in e.Params)
+                {
+                    string baseName = Sanitise(pn);
+                    string name = baseName, addr = ParamPrefix + mName + "/" + name;
+                    int suffix = 2;
+                    while (!seen.Add(addr)) { name = baseName + "_" + suffix++; addr = ParamPrefix + mName + "/" + name; }
+                    addrs.Add(addr);
+                }
+            }
+            return MeasureBundle(addrs);
+        }
+
+        public void SetMachineIncluded(string machineName, bool included)
+        {
+            var cur = new List<SelEntry>(_selection);
+            int idx = cur.FindIndex(e => e.Machine == machineName);
+            if (included && idx < 0)
+            {
+                if (cur.Count >= MaxMachines) return;          // honour the machine cap
+                cur.Add(new SelEntry { Machine = machineName, Params = Array.Empty<string>() });
+            }
+            else if (!included && idx >= 0)
+            {
+                cur.RemoveAt(idx);
+            }
+            else return;
+            Publish(cur);
+        }
+
+        public void SetParamSelected(string machineName, string paramName, bool selected)
+        {
+            var cur = new List<SelEntry>(_selection);
+            int idx = cur.FindIndex(e => e.Machine == machineName);
+            if (idx < 0)
+            {
+                if (!selected) return;
+                if (cur.Count >= MaxMachines) return;
+                cur.Add(new SelEntry { Machine = machineName, Params = new[] { paramName } });
+                Publish(cur);
+                return;
+            }
+
+            var ps = new List<string>(cur[idx].Params);
+            bool has = ps.Contains(paramName);
+            if (selected && !has) ps.Add(paramName);
+            else if (!selected && has) ps.Remove(paramName);
+            else return;
+            cur[idx] = new SelEntry { Machine = machineName, Params = ps.ToArray() };
+            Publish(cur);
+        }
+
+        public void SetAllParams(string machineName, bool selected)
+        {
+            var cur = new List<SelEntry>(_selection);
+            int idx = cur.FindIndex(e => e.Machine == machineName);
+            if (!selected)
+            {
+                if (idx < 0) return;
+                cur[idx] = new SelEntry { Machine = machineName, Params = Array.Empty<string>() };
+                Publish(cur);
+                return;
+            }
+            string[] all = GetGlobalParamNames(machineName);
+            if (idx < 0)
+            {
+                if (cur.Count >= MaxMachines) return;
+                cur.Add(new SelEntry { Machine = machineName, Params = all });
+            }
+            else cur[idx] = new SelEntry { Machine = machineName, Params = all };
+            Publish(cur);
+        }
+
+        void Publish(List<SelEntry> next)
+        {
+            _selection = next.ToArray();
+            _selectionEpoch++;
+        }
+
+        // ==================================================================
+        // Persistence. MachineState is XML-serialized by ReBuzz; we hand-roll a versioned byte[] into
+        // it (Patcher pattern). Restore is deferred to ImportFinished so the graph exists and machine
+        // names resolve; the name map reconciles load-time renames.
+        // ==================================================================
+        public class StateData
+        {
+            public const byte CurrentVersion = 1;
+            public byte Version = CurrentVersion;
+            public byte[]? Data;
+        }
+
+        public StateData MachineState
+        {
+            get
+            {
+                using var ms = new MemoryStream();
+                using var w = new BinaryWriter(ms);
+                w.Write(StateData.CurrentVersion);
+                SelEntry[] sel = _selection;
+                w.Write(sel.Length);
+                foreach (var e in sel)
+                {
+                    w.Write(e.Machine ?? "");
+                    w.Write(e.Params.Length);
+                    foreach (var p in e.Params) w.Write(p ?? "");
+                }
+                return new StateData { Data = ms.ToArray() };
+            }
+            set { _pendingLoad = value?.Data; }
+        }
+
+        public void ImportFinished(IDictionary<string, string> machineNameMap)
+        {
+            if (_pendingLoad == null) return;
+            try
+            {
+                using var ms = new MemoryStream(_pendingLoad);
+                using var r = new BinaryReader(ms);
+                byte version = r.ReadByte();
+                int mc = r.ReadInt32();
+                var list = new List<SelEntry>(mc);
+                for (int i = 0; i < mc; i++)
+                {
+                    string mn = r.ReadString();
+                    if (machineNameMap != null && machineNameMap.TryGetValue(mn, out string? mapped) && mapped != null)
+                        mn = mapped;                       // reconcile a load-time rename
+                    int pc = r.ReadInt32();
+                    var ps = new string[pc];
+                    for (int p = 0; p < pc; p++) ps[p] = r.ReadString();
+                    list.Add(new SelEntry { Machine = mn, Params = ps });
+                }
+                _selection = list.ToArray();
+                _selectionEpoch++;                          // trigger a resolve on the sender thread
+            }
+            catch (Exception ex)
+            {
+                LogOnce(ref _lastLoggedList, "Pedal OSC Data - load failed: " + ex.Message);
+            }
+            finally { _pendingLoad = null; }
+        }
+
+        // ==================================================================
+        // Helpers.
+        // ==================================================================
         void LogOnce(ref string last, string line)
         {
             try
@@ -415,40 +605,10 @@ namespace WDE.PedalOscData
                 last = line;
                 host.Machine?.Graph?.Buzz?.DCWriteLine(line);
             }
-            catch { /* logging must never break the sender */ }
+            catch { }
         }
 
-        /// <summary>
-        /// Render the Machine and First Param values as names rather than bare indices.
-        /// ReBuzz resolves this by name against the DescribeValueDelegate signature; returning
-        /// null falls back to the default numeric rendering.
-        /// </summary>
-        public string? DescribeValue(IParameter parameter, int value)
-        {
-            if (parameter == null) return null;
-
-            if (parameter.Name == "Machine")
-            {
-                if (value <= 0) return "(none)";
-                string[] names = _machineNames;           // volatile read of a complete array
-                if (value <= names.Length) return value + ": " + names[value - 1];
-                return value + ": (no machine)";
-            }
-
-            if (parameter.Name == "First Param")
-            {
-                string[] pNames = _paramNames;
-                if (value < pNames.Length) return value + ": " + pNames[value];
-                return value + ": (past end)";
-            }
-
-            return null;
-        }
-
-        /// <summary>
-        /// Make a string safe for an OSC address element. OSC reserves space and
-        /// # * , / ? [ ] { } - everything outside [a-z0-9_] is folded to '_'.
-        /// </summary>
+        /// <summary>Fold a string to a valid OSC address element: [a-z0-9_], everything else '_'.</summary>
         static string Sanitise(string s)
         {
             if (string.IsNullOrEmpty(s)) return "unnamed";
@@ -463,10 +623,6 @@ namespace WDE.PedalOscData
             return sb.Length == 0 ? "unnamed" : sb.ToString();
         }
 
-        // ------------------------------------------------------------------
-        // Teardown. Confirmed in the engine source: MachineManager.DeleteMachine ->
-        // ManagedMachineHost.Release() calls Dispose() on IDisposable machines.
-        // ------------------------------------------------------------------
         public void Dispose()
         {
             _running = false;
