@@ -69,9 +69,10 @@ figure for your selection.
 ## Parameters (rack)
 
 - **Beats/Bar** (1–16, default 4) — bar length for the bar-phase output.
-- **Dst IP 1–4** (octets; all zero = loopback) and **Port +** (offset from
-  9000) — destination, shared with pedal-osc. Saves with the song, editable
-  live. Point both machines at the same address to drive one receiver.
+- **Dst IP 1–4** (octets; default **192.168.0.0**; all four zero = loopback) and
+  **Port +** (offset from 9000) — destination, shared with pedal-osc. Saves with
+  the song, editable live. Point both machines at the same address to drive one
+  receiver; set the last octet(s) to your receiver's LAN address.
 
 ## Build & deploy
 

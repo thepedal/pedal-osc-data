@@ -61,13 +61,13 @@ namespace WDE.PedalOscData
                        MinValue = 1, MaxValue = 16, DefValue = 4)]
         public int BeatsPerBar { get; set; } = 4;
 
-        [ParameterDecl(Name = "Dst IP 1", Description = "Destination IP octet 1 (0 = loopback).",
-                       MinValue = 0, MaxValue = 254, DefValue = 0)]
-        public int DstIp1 { get; set; } = 0;
+        [ParameterDecl(Name = "Dst IP 1", Description = "Destination IP octet 1 (all four 0 = loopback).",
+                       MinValue = 0, MaxValue = 254, DefValue = 192)]
+        public int DstIp1 { get; set; } = 192;
 
         [ParameterDecl(Name = "Dst IP 2", Description = "Destination IP octet 2.",
-                       MinValue = 0, MaxValue = 254, DefValue = 0)]
-        public int DstIp2 { get; set; } = 0;
+                       MinValue = 0, MaxValue = 254, DefValue = 168)]
+        public int DstIp2 { get; set; } = 168;
 
         [ParameterDecl(Name = "Dst IP 3", Description = "Destination IP octet 3.",
                        MinValue = 0, MaxValue = 254, DefValue = 0)]
