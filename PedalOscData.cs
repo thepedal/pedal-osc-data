@@ -27,10 +27,15 @@ namespace WDE.PedalOscData
     /// receiver merges them by address.
     ///
     /// v2.0 change: the single (Machine, First Param, Params) parameter triple of v1.3 is replaced
-    /// by a name-keyed selection of up to 16 machines with an arbitrary subset of each machine's
-    /// global parameters, edited in the settings window (GUI.xaml) and persisted in MachineState.
-    /// The binding constraint remains the ~1400-byte MTU, so the real gate is the measured bundle
-    /// size, not a parameter count.
+    /// by a name-keyed selection of machines with an arbitrary subset of each machine's global
+    /// parameters, edited in the settings window (GUI.xaml) and persisted in MachineState.
+    ///
+    /// v2.1 change: the selection is no longer capped by one packet. The resolver splits the export
+    /// list into as many bundles as it needs, each under SafeBundleBytes, and the sender sends them
+    /// back to back every tick. Bundle 0 carries the version stamp and the song block; every later
+    /// bundle carries the version stamp and its share of the parameters. A receiver that latches
+    /// per address (the whole point of the addressed-value design) cannot tell the difference. The
+    /// 16-machine cap went with it: it only existed to keep the single packet honest.
     /// </summary>
     [MachineDecl(Name = "Pedal OSC Data", ShortName = "OSCData", Author = "WDE",
                  InputCount = 0, OutputCount = 0)]
@@ -44,13 +49,12 @@ namespace WDE.PedalOscData
         const string SongPrefix  = "/rebuzz/song/";
         const string ParamPrefix = "/rebuzz/param/";
 
-        // The bundle must fit one IP frame. Worst case measured at 1132 bytes in v1.x; keep a hair
-        // of headroom under the ~1400 MTU. Resolve trims to fit; the GUI meter warns before here.
+        // Each bundle must fit one IP frame without fragmentation: 1500-byte Ethernet MTU less the
+        // IP and UDP headers is 1472, and 1400 leaves room for VLAN tags or a VPN. Since v2.1 this
+        // caps a single bundle, not the selection: the resolver splits across bundles instead of
+        // trimming. On loopback it is only a convention, but a song should not break when it is
+        // pointed at a render box over the LAN, so the same split applies everywhere.
         const int SafeBundleBytes = 1400;
-
-        // UI affordance the user asked for. The byte budget usually bites first, but a hard machine
-        // cap keeps the settings window honest.
-        public const int MaxMachines = 16;
 
         // ---- parameters (>= 1 required or the machine fails to load; Build 11.1) ----
         // Selection is NOT a parameter any more (it is structured + GUI-edited -> MachineState,
@@ -128,12 +132,28 @@ namespace WDE.PedalOscData
             public float Span;
         }
 
-        volatile Export[] _exports = Array.Empty<Export>();
+        /// <summary>
+        /// The resolved send plan: the exports in selection order, cut into bundles. ChunkStart[c] is
+        /// the index of the first export in bundle c; bundle c runs to ChunkStart[c+1] or the end.
+        /// There is always at least one bundle (the song block alone). Immutable; swapped wholesale.
+        /// </summary>
+        sealed class Plan
+        {
+            public static readonly Plan Empty = new Plan(Array.Empty<Export>(), new[] { 0 }, new[] { 0 });
+            public readonly Export[] Exports;
+            public readonly int[] ChunkStart;
+            public readonly int[] ChunkBytes;    // measured size of each bundle, for the GUI and the log
+            public int BundleCount => ChunkStart.Length;
+            public int TotalBytes { get { int t = 0; foreach (int b in ChunkBytes) t += b; return t; } }
+            public Plan(Export[] exports, int[] chunkStart, int[] chunkBytes)
+            { Exports = exports; ChunkStart = chunkStart; ChunkBytes = chunkBytes; }
+        }
+
+        volatile Plan _plan = Plan.Empty;
 
         int _resolvedEpoch = -1;
         int _resolveTickCounter = 0;
-        volatile int _lastBundleBytes = 0;     // measured size of the last built bundle (for the GUI)
-        volatile int _droppedToFit = 0;        // params trimmed by the byte cap at last resolve
+        volatile int _droppedOversize = 0;     // params whose single address would not fit a bundle (never, in practice)
         string _lastLoggedList = "";
 
         readonly IBuzzMachineHost host;
@@ -199,12 +219,13 @@ namespace WDE.PedalOscData
 
         // ==================================================================
         // SENDER THREAD. Re-resolves on selection change (epoch) and periodically (~2s), polls cached
-        // refs, builds one bundle, sends one packet. All I/O here.
+        // refs, builds the planned bundles, sends them back to back. All I/O here.
         // ==================================================================
         void SenderLoop()
         {
             int periodMs = Math.Max(1, 1000 / SendHz);
             var msgs = new List<(string, float)>(8 + 64);
+            float[] values = Array.Empty<float>();   // one slot per export, grown on demand
 
             while (_running)
             {
@@ -219,39 +240,54 @@ namespace WDE.PedalOscData
                 }
 
                 TransportFrame f = _slots[_newest];
+                Plan plan = _plan;
+                Export[] exports = plan.Exports;
 
-                msgs.Clear();
-                msgs.Add((AddrVersion, SchemaVersion));
-                msgs.Add((SongPrefix + "beat", f.BeatPhase));
-                msgs.Add((SongPrefix + "bar", f.BarPhase));
-                msgs.Add((SongPrefix + "bpm", f.Bpm));
-                msgs.Add((SongPrefix + "playing", f.Playing));
-                msgs.Add((SongPrefix + "beatsperbar", f.BeatsPerBar));
-
-                Export[] exports = _exports;
+                // Poll every export once per tick, before any bundle goes out, so the bundles of one
+                // tick carry one consistent snapshot rather than values read microseconds apart.
+                if (values.Length < exports.Length) values = new float[exports.Length];
                 for (int i = 0; i < exports.Length; i++)
                 {
+                    float norm = 0f;
                     try
                     {
                         int raw = exports[i].Param.GetValue(0);   // hot: ConcurrentDictionary read
-                        float norm = (raw - exports[i].Min) / exports[i].Span;
+                        norm = (raw - exports[i].Min) / exports[i].Span;
                         if (norm < 0f) norm = 0f; else if (norm > 1f) norm = 1f;
-                        msgs.Add((exports[i].Address, norm));
                     }
                     catch { /* machine removed mid-poll; next resolve drops it */ }
+                    values[i] = norm;
                 }
 
-                byte[] pkt = OscEncoder.EncodeBundle(msgs.ToArray());
-                _osc.Send(pkt, pkt.Length);
+                for (int c = 0; c < plan.BundleCount; c++)
+                {
+                    int from = plan.ChunkStart[c];
+                    int to = c + 1 < plan.BundleCount ? plan.ChunkStart[c + 1] : exports.Length;
+
+                    msgs.Clear();
+                    msgs.Add((AddrVersion, SchemaVersion));
+                    if (c == 0)
+                    {
+                        msgs.Add((SongPrefix + "beat", f.BeatPhase));
+                        msgs.Add((SongPrefix + "bar", f.BarPhase));
+                        msgs.Add((SongPrefix + "bpm", f.Bpm));
+                        msgs.Add((SongPrefix + "playing", f.Playing));
+                        msgs.Add((SongPrefix + "beatsperbar", f.BeatsPerBar));
+                    }
+                    for (int i = from; i < to; i++) msgs.Add((exports[i].Address, values[i]));
+
+                    byte[] pkt = OscEncoder.EncodeBundle(msgs.ToArray());
+                    _osc.Send(pkt, pkt.Length);
+                }
 
                 Thread.Sleep(periodMs);
             }
         }
 
         // ==================================================================
-        // COLD PATH - sender thread only. Walks up to 16 machines' ParameterGroups (each allocates),
-        // so it runs at ~0.5 Hz and caches. Resolves the name-keyed selection against the live graph,
-        // builds addresses, and trims from the end until the encoded bundle fits SafeBundleBytes.
+        // COLD PATH - sender thread only. Walks the selected machines' ParameterGroups (each
+        // allocates), so it runs at ~0.5 Hz and caches. Resolves the name-keyed selection against the
+        // live graph, builds addresses, and cuts the list into bundles that each fit SafeBundleBytes.
         // ==================================================================
         void ResolveSelection(int epoch)
         {
@@ -263,9 +299,8 @@ namespace WDE.PedalOscData
                 SelEntry[] sel = _selection;
                 if (song == null || sel.Length == 0)
                 {
-                    _exports = Array.Empty<Export>();
-                    _lastBundleBytes = MeasureBundle(Array.Empty<string>());
-                    _droppedToFit = 0;
+                    _plan = new Plan(Array.Empty<Export>(), new[] { 0 }, new[] { MeasureBundle(Array.Empty<string>(), true) });
+                    _droppedOversize = 0;
                     return;
                 }
 
@@ -317,47 +352,88 @@ namespace WDE.PedalOscData
                     }
                 }
 
-                // Trim from the end until the whole bundle fits one frame. Continuous values self-heal
-                // under last-writer-wins, but we keep the single-bundle-per-frame invariant here and
-                // let the GUI meter stop the user before it ever comes to trimming.
-                int dropped = 0;
+                // Cut the list into bundles. Nothing is trimmed any more: a parameter is dropped only
+                // if its single address would not fit a bundle on its own, which no Buzz name reaches.
                 var addrs = new List<string>(built.Count);
                 foreach (var e in built) addrs.Add(e.Address);
-                while (built.Count > 0 && MeasureBundle(addrs) > SafeBundleBytes)
-                {
-                    built.RemoveAt(built.Count - 1);
-                    addrs.RemoveAt(addrs.Count - 1);
-                    dropped++;
-                }
+                int[] chunkStart = PlanChunks(addrs, out int[] chunkBytes, out List<int> oversize);
+                for (int i = oversize.Count - 1; i >= 0; i--) built.RemoveAt(oversize[i]);
 
-                _exports = built.ToArray();
-                _lastBundleBytes = MeasureBundle(addrs);
-                _droppedToFit = dropped;
+                var plan = new Plan(built.ToArray(), chunkStart, chunkBytes);
+                _plan = plan;
+                _droppedOversize = oversize.Count;
                 LogOnce(ref _lastLoggedList,
-                    $"Pedal OSC Data - exporting {built.Count} params from {sel.Length} machine(s), "
-                    + $"{_lastBundleBytes}/{SafeBundleBytes} bytes"
-                    + (dropped > 0 ? $" ({dropped} dropped to fit)" : ""));
+                    $"Pedal OSC Data - exporting {built.Count} params from {sel.Length} machine(s) in "
+                    + $"{plan.BundleCount} bundle(s), {plan.TotalBytes} bytes per tick"
+                    + (oversize.Count > 0 ? $" ({oversize.Count} dropped: address too long for one bundle)" : ""));
             }
             catch (Exception ex)
             {
-                _exports = Array.Empty<Export>();
+                _plan = Plan.Empty;
                 LogOnce(ref _lastLoggedList, "Pedal OSC Data - resolve failed: " + ex.Message);
             }
         }
 
-        // Exact bundle size via the canonical encoder (drift-proof). song block + the given param
-        // addresses, dummy values. Cheap enough for 0.5 Hz resolve and UI-rate metering.
-        int MeasureBundle(IReadOnlyList<string> paramAddrs)
+        /// <summary>
+        /// Greedy, in selection order: bundle 0 opens with the version stamp and the song block,
+        /// every later bundle with the version stamp alone; an address goes into the open bundle if
+        /// the measured size stays within SafeBundleBytes, else it opens the next. Returns the first
+        /// export index of each bundle; chunkBytes is each bundle's measured size. An address that
+        /// would not fit even a fresh bundle on its own is reported in oversize (indices into addrs,
+        /// ascending) and left out; the caller removes those exports so indices stay aligned. No
+        /// Buzz name comes near that, but the case is closed rather than left to fragment. Sizes come
+        /// from the canonical encoder through MeasureBundle, so the plan cannot drift from the bytes
+        /// sent. Pure and static: the GUI calls it on an address list built without a graph walk.
+        /// </summary>
+        static int[] PlanChunks(IReadOnlyList<string> addrs, out int[] chunkBytes, out List<int> oversize)
         {
-            var probe = new List<(string, float)>(6 + paramAddrs.Count)
+            var starts = new List<int> { 0 };
+            var bytes = new List<int>();
+            oversize = new List<int>();
+            var cur = new List<string>();
+            var alone = new List<string>(1) { "" };
+            bool first = true;                          // the open bundle is bundle 0 (carries the song block)
+            int kept = 0;                               // exports placed so far = the next export's index
+
+            for (int i = 0; i < addrs.Count; i++)
             {
-                (AddrVersion, SchemaVersion),
-                (SongPrefix + "beat", 0f),
-                (SongPrefix + "bar", 0f),
-                (SongPrefix + "bpm", 0f),
-                (SongPrefix + "playing", 0f),
-                (SongPrefix + "beatsperbar", 0f),
-            };
+                cur.Add(addrs[i]);
+                if (MeasureBundle(cur, first) <= SafeBundleBytes) { kept++; continue; }
+                cur.RemoveAt(cur.Count - 1);
+
+                alone[0] = addrs[i];
+                if (MeasureBundle(alone, false) > SafeBundleBytes) { oversize.Add(i); continue; }
+
+                // Close the open bundle and start the next one with this address. The open bundle is
+                // never an empty tail bundle here: an address that fits a fresh bundle fits an empty
+                // tail bundle, so it would have been placed above.
+                bytes.Add(MeasureBundle(cur, first));
+                starts.Add(kept);
+                cur.Clear();
+                first = false;
+                cur.Add(addrs[i]);
+                kept++;
+            }
+            bytes.Add(MeasureBundle(cur, first));
+
+            chunkBytes = bytes.ToArray();
+            return starts.ToArray();
+        }
+
+        // Exact bundle size via the canonical encoder (drift-proof): the version stamp, the song
+        // block when withSong, then the given param addresses with dummy values. Cheap enough for
+        // the 0.5 Hz resolve and for UI-rate metering.
+        static int MeasureBundle(IReadOnlyList<string> paramAddrs, bool withSong)
+        {
+            var probe = new List<(string, float)>(6 + paramAddrs.Count) { (AddrVersion, SchemaVersion) };
+            if (withSong)
+            {
+                probe.Add((SongPrefix + "beat", 0f));
+                probe.Add((SongPrefix + "bar", 0f));
+                probe.Add((SongPrefix + "bpm", 0f));
+                probe.Add((SongPrefix + "playing", 0f));
+                probe.Add((SongPrefix + "beatsperbar", 0f));
+            }
             for (int i = 0; i < paramAddrs.Count; i++) probe.Add((paramAddrs[i], 0f));
             try { return OscEncoder.EncodeBundle(probe.ToArray()).Length; }
             catch { return 0; }
@@ -370,8 +446,9 @@ namespace WDE.PedalOscData
         // ==================================================================
 
         public int MaxBundleBytesPublic => SafeBundleBytes;
-        public int LastBundleBytes => _lastBundleBytes;
-        public int DroppedToFit => _droppedToFit;
+        public int LastBundleCount => _plan.BundleCount;
+        public int LastTotalBytes => _plan.TotalBytes;
+        public int DroppedOversize => _droppedOversize;
 
         /// <summary>All machine names in song order, excluding this machine itself.</summary>
         public string[] GetSongMachineNames()
@@ -445,9 +522,10 @@ namespace WDE.PedalOscData
             return false;
         }
 
-        /// <summary>Estimate the bundle size for the CURRENT selection (address math only, no graph
-        /// walk) so the meter can update live as boxes are ticked - even before the next resolve.</summary>
-        public int EstimateBundleBytes()
+        /// <summary>Plan the CURRENT selection (address math only, no graph walk) so the meter can
+        /// update live as boxes are ticked, before the next resolve. Returns the total bytes per tick;
+        /// bundles is how many packets that is, lastBundleBytes how full the final one is.</summary>
+        public int EstimatePlan(out int bundles, out int lastBundleBytes)
         {
             var seen = new HashSet<string>(StringComparer.Ordinal);
             var addrs = new List<string>();
@@ -463,7 +541,12 @@ namespace WDE.PedalOscData
                     addrs.Add(addr);
                 }
             }
-            return MeasureBundle(addrs);
+            PlanChunks(addrs, out int[] chunkBytes, out _);
+            bundles = chunkBytes.Length;
+            lastBundleBytes = chunkBytes[chunkBytes.Length - 1];
+            int total = 0;
+            foreach (int b in chunkBytes) total += b;
+            return total;
         }
 
         public void SetMachineIncluded(string machineName, bool included)
@@ -472,7 +555,6 @@ namespace WDE.PedalOscData
             int idx = cur.FindIndex(e => e.Machine == machineName);
             if (included && idx < 0)
             {
-                if (cur.Count >= MaxMachines) return;          // honour the machine cap
                 cur.Add(new SelEntry { Machine = machineName, Params = Array.Empty<string>() });
             }
             else if (!included && idx >= 0)
@@ -490,7 +572,6 @@ namespace WDE.PedalOscData
             if (idx < 0)
             {
                 if (!selected) return;
-                if (cur.Count >= MaxMachines) return;
                 cur.Add(new SelEntry { Machine = machineName, Params = new[] { paramName } });
                 Publish(cur);
                 return;
@@ -519,7 +600,6 @@ namespace WDE.PedalOscData
             string[] all = GetGlobalParamNames(machineName);
             if (idx < 0)
             {
-                if (cur.Count >= MaxMachines) return;
                 cur.Add(new SelEntry { Machine = machineName, Params = all });
             }
             else cur[idx] = new SelEntry { Machine = machineName, Params = all };
@@ -628,7 +708,7 @@ namespace WDE.PedalOscData
             _running = false;
             try { _sender?.Join(200); } catch { }
             _osc.Dispose();
-            _exports = Array.Empty<Export>();
+            _plan = Plan.Empty;
         }
     }
 }

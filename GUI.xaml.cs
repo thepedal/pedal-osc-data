@@ -8,9 +8,11 @@ namespace WDE.PedalOscData
 {
     /// <summary>
     /// Settings window for Pedal OSC Data. Master (machines in song) / detail (that machine's global
-    /// params) with per-parameter checkboxes and a live, measured byte-budget meter. Lists are built
-    /// in code (dynamic counts) - the Patcher idiom. The machine is the single source of truth for the
-    /// selection; this control only reads it and calls its mutators.
+    /// params) with per-parameter checkboxes and a live, measured meter of how many bundles the
+    /// selection takes per tick and how full the last one is. Lists are built in code (dynamic
+    /// counts) - the Patcher idiom. The machine is the single source of truth for the selection; this
+    /// control only reads it and calls its mutators. Since v2.1 nothing is refused here: a selection
+    /// that outgrows one packet simply takes two.
     /// </summary>
     public partial class GUI : UserControl, IMachineGUI
     {
@@ -143,24 +145,7 @@ namespace WDE.PedalOscData
         {
             if (building || machine == null || selectedMachine == null) return;
             var cb = (CheckBox)sender;
-
-            // Guard the byte budget: if ticking this on would overflow the frame, refuse and revert.
-            if (cb.IsChecked == true)
-            {
-                int before = machine.EstimateBundleBytes();
-                machine.SetParamSelected(selectedMachine, (string)cb.Tag, true);
-                if (machine.EstimateBundleBytes() > machine.MaxBundleBytesPublic)
-                {
-                    machine.SetParamSelected(selectedMachine, (string)cb.Tag, false);
-                    building = true; cb.IsChecked = false; building = false;
-                    FlashMeterFull();
-                    return;
-                }
-            }
-            else
-            {
-                machine.SetParamSelected(selectedMachine, (string)cb.Tag, false);
-            }
+            machine.SetParamSelected(selectedMachine, (string)cb.Tag, cb.IsChecked == true);
             BuildMachineList();
             RefreshMeter();
             RefreshSummary();
@@ -170,7 +155,6 @@ namespace WDE.PedalOscData
         {
             if (machine == null || selectedMachine == null) return;
             machine.SetAllParams(selectedMachine, true);
-            // SetAllParams may overshoot the budget; resolve trims the packet, but keep the UI honest.
             BuildMachineList(); BuildParamList(); RefreshMeter(); RefreshSummary();
         }
 
@@ -184,31 +168,30 @@ namespace WDE.PedalOscData
         void Search_TextChanged(object sender, TextChangedEventArgs e) => BuildParamList();
 
         // ── Meter / summary / destination ─────────────────────────────────────
+        // The bar shows how full the LAST bundle is, so it fills towards the frame limit and drops
+        // back as a new bundle opens; the text carries the totals. Colour follows the packet count:
+        // one bundle green, two to four amber, five or more red (that is 625+ packets a second from
+        // this one machine - fine on loopback, worth noticing on a LAN).
         void RefreshMeter()
         {
             if (machine == null) return;
-            int bytes = machine.EstimateBundleBytes();
+            int total = machine.EstimatePlan(out int bundles, out int last);
             int max   = machine.MaxBundleBytesPublic;
-            double frac = max > 0 ? Math.Min(1.0, (double)bytes / max) : 0;
+            double frac = max > 0 ? Math.Min(1.0, (double)last / max) : 0;
 
-            MeterText.Text = $"{bytes} / {max} bytes · {machine.SelectedParamCount} params";
+            MeterText.Text = bundles == 1
+                ? $"{total} / {max} bytes · 1 bundle · {machine.SelectedParamCount} params"
+                : $"{total} bytes · {bundles} bundles ({last} / {max} in the last) · {machine.SelectedParamCount} params";
             MeterFill.SetFillWidthLater(this, frac);
-            MeterFill.Fill = bytes > max ? RedBrush : (bytes > 1200 ? AmberBrush : GreenBrush);
-            MeterText.Foreground = bytes > max ? RedBrush : (bytes > 1200 ? AmberBrush : MutedBrush);
-        }
-
-        void FlashMeterFull()
-        {
-            MeterFill.Fill = RedBrush;
-            MeterText.Foreground = RedBrush;
-            MeterText.Text = $"frame full — {machine.MaxBundleBytesPublic} bytes · remove a param to add another";
+            var brush = bundles >= 5 ? RedBrush : (bundles >= 2 ? AmberBrush : GreenBrush);
+            MeterFill.Fill = brush;
+            MeterText.Foreground = bundles >= 2 ? brush : MutedBrush;
         }
 
         void RefreshSummary()
         {
             if (machine == null) return;
-            Summary.Text = $"{machine.SelectedMachineCount} of {PedalOscDataMachine.MaxMachines} machines · "
-                         + $"{machine.SelectedParamCount} params";
+            Summary.Text = $"{machine.SelectedMachineCount} machines · {machine.SelectedParamCount} params";
         }
 
         void RefreshDest()
