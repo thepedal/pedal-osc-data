@@ -1,6 +1,7 @@
 using System;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Input;
 using System.Windows.Media;
 using BuzzGUI.Interfaces;
 
@@ -23,9 +24,13 @@ namespace WDE.PedalOscData
         static readonly SolidColorBrush AmberBrush  = new(Color.FromRgb(0xEF, 0x9F, 0x27));
         static readonly SolidColorBrush RedBrush    = new(Color.FromRgb(0xE2, 0x4B, 0x4A));
 
+        static readonly SolidColorBrush HeadBrush = new(Color.FromRgb(0x22, 0x22, 0x22));
+        static readonly SolidColorBrush LineBrush = new(Color.FromRgb(0x7F, 0xB8, 0xFF));
+
         PedalOscDataMachine? machine;
         string? selectedMachine;
         bool building;   // guards checkbox events fired while we repopulate
+        TextBox? trackLoBox, trackHiBox;   // the range editor's two fields, for in-place re-clamp
 
         public GUI() { InitializeComponent(); }
 
@@ -74,7 +79,7 @@ namespace WDE.PedalOscData
                 cb.Unchecked += MachineCheck_Changed;
                 DockPanel.SetDock(cb, Dock.Left);
 
-                int pc = machine.GetSelectedParams(name).Length;
+                int pc = machine.GetSelectedAddressCount(name);
                 var count = new TextBlock
                 {
                     Text = pc > 0 ? pc.ToString() : "",
@@ -119,10 +124,19 @@ namespace WDE.PedalOscData
         {
             building = true;
             ParamList.Children.Clear();
+            trackLoBox = trackHiBox = null;
             ParamHeader.Text = selectedMachine ?? "Parameters";
             if (machine == null || selectedMachine == null) { building = false; return; }
 
             string filter = (Search.Text ?? "").Trim().ToLowerInvariant();
+
+            int trackCount = machine.GetTrackCount(selectedMachine);
+            string[] trackParams = trackCount > 0 ? machine.GetTrackParamNames(selectedMachine) : Array.Empty<string>();
+            bool hasTrack = trackParams.Length > 0;
+
+            // When a machine has both groups, label them so the two blocks don't read as one flat list.
+            if (hasTrack) ParamList.Children.Add(MakeSectionHeader("Global parameters", null, null));
+
             foreach (string p in machine.GetGlobalParamNames(selectedMachine))
             {
                 if (filter.Length > 0 && !p.ToLowerInvariant().Contains(filter)) continue;
@@ -138,6 +152,33 @@ namespace WDE.PedalOscData
                 cb.Unchecked += ParamCheck_Changed;
                 ParamList.Children.Add(cb);
             }
+
+            if (hasTrack)
+            {
+                ParamList.Children.Add(MakeSectionHeader(
+                    $"Track parameters — {trackCount} track{(trackCount == 1 ? "" : "s")}",
+                    onAll:  () => { machine.SetAllTrackParams(selectedMachine!, true);  BuildMachineList(); BuildParamList(); RefreshMeter(); RefreshSummary(); },
+                    onNone: () => { machine.SetAllTrackParams(selectedMachine!, false); BuildMachineList(); BuildParamList(); RefreshMeter(); RefreshSummary(); }));
+
+                ParamList.Children.Add(MakeRangeRow(trackCount));
+
+                foreach (string p in trackParams)
+                {
+                    if (filter.Length > 0 && !p.ToLowerInvariant().Contains(filter)) continue;
+                    var cb = new CheckBox
+                    {
+                        Content = p,
+                        Foreground = TextBrush,
+                        IsChecked = machine.IsTrackParamSelected(selectedMachine, p),
+                        Margin = new Thickness(6, 3, 6, 3),
+                        Tag = p
+                    };
+                    cb.Checked   += TrackParamCheck_Changed;
+                    cb.Unchecked += TrackParamCheck_Changed;
+                    ParamList.Children.Add(cb);
+                }
+            }
+
             building = false;
         }
 
@@ -150,6 +191,105 @@ namespace WDE.PedalOscData
             RefreshMeter();
             RefreshSummary();
         }
+
+        void TrackParamCheck_Changed(object sender, RoutedEventArgs e)
+        {
+            if (building || machine == null || selectedMachine == null) return;
+            var cb = (CheckBox)sender;
+            machine.SetTrackParamSelected(selectedMachine, (string)cb.Tag, cb.IsChecked == true);
+            BuildMachineList();
+            RefreshMeter();
+            RefreshSummary();
+        }
+
+        // A section divider with a title and, optionally, All/None buttons for that section.
+        FrameworkElement MakeSectionHeader(string text, Action? onAll, Action? onNone)
+        {
+            var dp = new DockPanel { Background = HeadBrush, Margin = new Thickness(0, 6, 0, 2), LastChildFill = true };
+            if (onNone != null)
+            {
+                var none = MakeToolButton("None"); none.Click += (_, __) => onNone();
+                DockPanel.SetDock(none, Dock.Right); dp.Children.Add(none);
+            }
+            if (onAll != null)
+            {
+                var all = MakeToolButton("All"); all.Click += (_, __) => onAll();
+                DockPanel.SetDock(all, Dock.Right); dp.Children.Add(all);
+            }
+            dp.Children.Add(new TextBlock
+            {
+                Text = text, Foreground = MutedBrush, Padding = new Thickness(6, 3, 6, 3),
+                VerticalAlignment = VerticalAlignment.Center
+            });
+            return dp;
+        }
+
+        // The track-range editor: "Export tracks [lo] to [hi]   (0–N-1)". Commits on Enter or focus
+        // loss; the machine clamps lo/hi to the live track count and lo<=hi, and we echo the clamped
+        // values back into the boxes in place (no list rebuild, so focus and scroll survive).
+        FrameworkElement MakeRangeRow(int trackCount)
+        {
+            machine!.GetTrackRange(selectedMachine!, out int lo, out int hi);
+
+            var panel = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(6, 2, 6, 4) };
+            panel.Children.Add(new TextBlock { Text = "Export tracks", Foreground = TextBrush, VerticalAlignment = VerticalAlignment.Center });
+
+            trackLoBox = MakeNumBox(lo);
+            trackLoBox.Margin = new Thickness(8, 0, 0, 0);
+            trackHiBox = MakeNumBox(hi);
+
+            panel.Children.Add(trackLoBox);
+            panel.Children.Add(new TextBlock { Text = "to", Foreground = MutedBrush, Margin = new Thickness(6, 0, 6, 0), VerticalAlignment = VerticalAlignment.Center });
+            panel.Children.Add(trackHiBox);
+            panel.Children.Add(new TextBlock { Text = $"(0–{Math.Max(0, trackCount - 1)})", Foreground = MutedBrush, Margin = new Thickness(8, 0, 0, 0), VerticalAlignment = VerticalAlignment.Center });
+            return panel;
+        }
+
+        TextBox MakeNumBox(int value)
+        {
+            var tb = new TextBox
+            {
+                Text = value.ToString(),
+                Width = 40,
+                Height = 22,
+                Background = new SolidColorBrush(Color.FromRgb(0x2A, 0x2A, 0x2A)),
+                Foreground = TextBrush,
+                BorderBrush = new SolidColorBrush(Color.FromRgb(0x48, 0x48, 0x48)),
+                VerticalContentAlignment = VerticalAlignment.Center,
+                TextAlignment = TextAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            };
+            tb.LostFocus += (_, __) => CommitTrackRange();
+            tb.KeyDown += (_, ev) => { if (ev.Key == Key.Enter) { CommitTrackRange(); ev.Handled = true; } };
+            return tb;
+        }
+
+        Button MakeToolButton(string text)
+        {
+            var b = new Button { Content = text, Margin = new Thickness(2, 2, 6, 2), Padding = new Thickness(8, 1, 8, 1), Height = 20, Cursor = System.Windows.Input.Cursors.Hand };
+            if (TryFindResource("ToolButtonStyle") is Style s) b.Style = s;
+            return b;
+        }
+
+        void CommitTrackRange()
+        {
+            if (building || machine == null || selectedMachine == null || trackLoBox == null || trackHiBox == null) return;
+            int lo = ParseInt(trackLoBox.Text, 0);
+            int hi = ParseInt(trackHiBox.Text, 0);
+            machine.SetTrackRange(selectedMachine, lo, hi);
+
+            machine.GetTrackRange(selectedMachine, out int clo, out int chi);
+            building = true;
+            trackLoBox.Text = clo.ToString();
+            trackHiBox.Text = chi.ToString();
+            building = false;
+
+            BuildMachineList();
+            RefreshMeter();
+            RefreshSummary();
+        }
+
+        static int ParseInt(string? s, int fallback) => int.TryParse((s ?? "").Trim(), out int v) ? v : fallback;
 
         void BtnAll_Click(object sender, RoutedEventArgs e)
         {
@@ -180,8 +320,8 @@ namespace WDE.PedalOscData
             double frac = max > 0 ? Math.Min(1.0, (double)last / max) : 0;
 
             MeterText.Text = bundles == 1
-                ? $"{total} / {max} bytes · 1 bundle · {machine.SelectedParamCount} params"
-                : $"{total} bytes · {bundles} bundles ({last} / {max} in the last) · {machine.SelectedParamCount} params";
+                ? $"{total} / {max} bytes · 1 bundle · {machine.SelectedAddressCount} values"
+                : $"{total} bytes · {bundles} bundles ({last} / {max} in the last) · {machine.SelectedAddressCount} values";
             MeterFill.SetFillWidthLater(this, frac);
             var brush = bundles >= 5 ? RedBrush : (bundles >= 2 ? AmberBrush : GreenBrush);
             MeterFill.Fill = brush;
@@ -191,7 +331,7 @@ namespace WDE.PedalOscData
         void RefreshSummary()
         {
             if (machine == null) return;
-            Summary.Text = $"{machine.SelectedMachineCount} machines · {machine.SelectedParamCount} params";
+            Summary.Text = $"{machine.SelectedMachineCount} machines · {machine.SelectedAddressCount} values";
         }
 
         void RefreshDest()

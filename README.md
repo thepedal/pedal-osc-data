@@ -14,6 +14,21 @@ Because it knows the sequencer's grid rather than inferring it from a waveform,
 visuals driven by this are **locked to the beat**, not merely reacting to
 loudness.
 
+## What's new in v2.2
+
+**Per-track parameter export.** Alongside a machine's global parameters, you can
+now export its **track-group** parameters (the per-voice / per-channel values a
+tracker-style machine automates per row) and choose **which tracks** with a
+range picker in the settings window. Each exported track value gets its own
+address, `/rebuzz/param/<machine>/<param>/<track>` (0-based track index), so a
+receiver can drive a different visual per voice.
+
+It is still **value-polling, not events** — the same model as the global export.
+A per-track value re-set to the *same* number on consecutive rows reads as
+unchanged (the note-retrigger case); this is ideal for automated or continuous
+track parameters (a per-voice cutoff sweep, say) and is not a note-event source.
+A song saved by v2.0/v2.1 loads unchanged (track selection defaults to empty).
+
 ## What's new in v2.1
 
 The selection is no longer limited to what fits one UDP packet. The machine now
@@ -53,7 +68,8 @@ the wire since v2.0:
 | `/rebuzz/song/bpm` | tempo |
 | `/rebuzz/song/playing` | 1 = running, 0 = stopped |
 | `/rebuzz/song/beatsperbar` | from the Beats/Bar parameter |
-| `/rebuzz/param/<machine>/<param>` | parameter value, normalised 0..1 |
+| `/rebuzz/param/<machine>/<param>` | global parameter value, normalised 0..1 |
+| `/rebuzz/param/<machine>/<param>/<track>` | per-track parameter value, normalised 0..1 (v2.2) |
 
 Machine and parameter names are lowercased and folded to `[a-z0-9_]`. Duplicate
 addresses get a `_2`, `_3` suffix. `playing == 0` means **hold**, not reset —
@@ -74,8 +90,12 @@ Open the machine's parameter window to get a master/detail view:
 
 - **Left — machines in song.** A checkbox includes a machine; the number shows
   how many of its params are selected.
-- **Right — the selected machine's global parameters.** Individual checkboxes,
-  a search box, and All / None. Internal-type and zero-range params are hidden.
+- **Right — the selected machine's parameters.** Individual checkboxes, a search
+  box, and All / None. Internal-type and zero-range params are hidden. If the
+  machine has a **track group**, a second section lists its track parameters with
+  its own All / None and an **"Export tracks [lo] to [hi]"** range editor
+  (clamped to the live track count); the chosen range applies to every ticked
+  track parameter of that machine.
 - **Bottom — a live, *measured* meter.** The text gives the bytes per tick, the
   number of bundles that takes, and the parameter count; the bar shows how full
   the last bundle is, so it fills towards the 1400-byte frame and drops back as

@@ -36,6 +36,14 @@ namespace WDE.PedalOscData
     /// bundle carries the version stamp and its share of the parameters. A receiver that latches
     /// per address (the whole point of the addressed-value design) cannot tell the difference. The
     /// 16-machine cap went with it: it only existed to keep the single packet honest.
+    ///
+    /// v2.2 change: per-track parameter export. Alongside each machine's chosen Global-group params,
+    /// the selection can carry chosen Track-group params plus one inclusive track range [lo..hi];
+    /// the resolver emits one address per (track param x track in range),
+    /// /rebuzz/param/&lt;machine&gt;/&lt;param&gt;/&lt;track&gt;, polling GetValue(track). The range is picked in the
+    /// settings window and clamped to the live TrackCount at resolve time. Still value-polling, not
+    /// events: a per-track value re-set to the same number reads as unchanged (the Note-parameter
+    /// retrigger case the MIDI machine hit) - fine for automated/continuous track params.
     /// </summary>
     [MachineDecl(Name = "Pedal OSC Data", ShortName = "OSCData", Author = "WDE",
                  InputCount = 0, OutputCount = 0)]
@@ -114,7 +122,17 @@ namespace WDE.PedalOscData
         sealed class SelEntry
         {
             public string Machine = "";
-            public string[] Params = Array.Empty<string>();
+            public string[] Params = Array.Empty<string>();          // chosen GLOBAL-group param names
+
+            // Per-track export. TrackParams are names chosen from the machine's TRACK group; the
+            // one inclusive range [TrackLo..TrackHi] says which tracks to emit them for. The range
+            // is machine-level because TrackCount is a property of the track group, shared by every
+            // track parameter in it. Stored as the user picked it and clamped to the live TrackCount
+            // at resolve time, so a range saved against a wider track count simply covers fewer
+            // tracks until the count grows back.
+            public string[] TrackParams = Array.Empty<string>();
+            public int TrackLo = 0;
+            public int TrackHi = 0;
         }
 
         // Immutable snapshot; swapped wholesale. Readers (sender thread) always see a complete array.
@@ -130,6 +148,7 @@ namespace WDE.PedalOscData
             public string Address = "";
             public float Min;
             public float Span;
+            public int Track;   // which track to poll; 0 for global-group params (one track only)
         }
 
         /// <summary>
@@ -251,7 +270,7 @@ namespace WDE.PedalOscData
                     float norm = 0f;
                     try
                     {
-                        int raw = exports[i].Param.GetValue(0);   // hot: ConcurrentDictionary read
+                        int raw = exports[i].Param.GetValue(exports[i].Track);   // hot: ConcurrentDictionary read
                         norm = (raw - exports[i].Min) / exports[i].Span;
                         if (norm < 0f) norm = 0f; else if (norm > 1f) norm = 1f;
                     }
@@ -349,6 +368,56 @@ namespace WDE.PedalOscData
                         }
 
                         built.Add(new Export { Param = p, Address = addr, Min = p.MinValue, Span = span });
+                    }
+
+                    // --- per-track parameters (Track group) ---
+                    // One Export per (chosen track-param x track in the clamped range), each addressed
+                    // /rebuzz/param/<machine>/<param>/<track>. The range is clamped to the LIVE
+                    // TrackCount here, so the 2 s periodic resolve follows tracks as they are added or
+                    // removed. GetValue(track) reads the same per-track ConcurrentDictionary the global
+                    // read uses, so the hot path stays identical in cost and thread-safety.
+                    if (e.TrackParams.Length > 0)
+                    {
+                        IParameterGroup? trackGroup = null;
+                        foreach (var g in target.ParameterGroups)
+                            if (g.Type == ParameterGroupType.Track) { trackGroup = g; break; }
+
+                        if (trackGroup != null && trackGroup.TrackCount > 0)
+                        {
+                            int lo = e.TrackLo < 0 ? 0 : e.TrackLo;
+                            int hi = e.TrackHi > trackGroup.TrackCount - 1 ? trackGroup.TrackCount - 1 : e.TrackHi;
+
+                            if (hi >= lo)   // a reversed/empty range exports nothing rather than guessing
+                            {
+                                var tByName = new Dictionary<string, IParameter>(StringComparer.Ordinal);
+                                foreach (var p in trackGroup.Parameters)
+                                    if (!tByName.ContainsKey(p.Name)) tByName[p.Name] = p;
+
+                                foreach (string pn in e.TrackParams)
+                                {
+                                    if (!tByName.TryGetValue(pn, out IParameter? p) || p == null) continue;
+                                    if (p.Type == ParameterType.Internal) continue;
+
+                                    float span = p.MaxValue - p.MinValue;
+                                    if (span <= 0f) continue;
+
+                                    string baseName = Sanitise(p.Name);
+                                    for (int t = lo; t <= hi; t++)
+                                    {
+                                        string name = baseName + "/" + t;
+                                        string addr = ParamPrefix + mName + "/" + name;
+                                        int suffix = 2;
+                                        while (!addrSeen.Add(addr))     // keep addresses globally unique
+                                        {
+                                            name = baseName + "_" + suffix++ + "/" + t;
+                                            addr = ParamPrefix + mName + "/" + name;
+                                        }
+
+                                        built.Add(new Export { Param = p, Address = addr, Min = p.MinValue, Span = span, Track = t });
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -494,6 +563,74 @@ namespace WDE.PedalOscData
             return Array.Empty<string>();
         }
 
+        /// <summary>Live track count of a machine's Track group (0 if it has none).</summary>
+        public int GetTrackCount(string machineName)
+        {
+            try
+            {
+                ISong? song = host.Machine?.Graph?.Buzz?.Song;
+                if (song == null) return 0;
+                foreach (var m in song.Machines)
+                {
+                    if (m.Name != machineName) continue;
+                    foreach (var g in m.ParameterGroups)
+                        if (g.Type == ParameterGroupType.Track) return g.TrackCount;
+                    return 0;
+                }
+            }
+            catch { }
+            return 0;
+        }
+
+        /// <summary>Exportable track-group parameter names of a machine (Internal / zero-span excluded).</summary>
+        public string[] GetTrackParamNames(string machineName)
+        {
+            try
+            {
+                ISong? song = host.Machine?.Graph?.Buzz?.Song;
+                if (song == null) return Array.Empty<string>();
+                foreach (var m in song.Machines)
+                {
+                    if (m.Name != machineName) continue;
+                    foreach (var g in m.ParameterGroups)
+                    {
+                        if (g.Type != ParameterGroupType.Track) continue;
+                        var list = new List<string>(g.Parameters.Count);
+                        foreach (var p in g.Parameters)
+                        {
+                            if (p.Type == ParameterType.Internal) continue;
+                            if (p.MaxValue - p.MinValue <= 0) continue;
+                            list.Add(p.Name);
+                        }
+                        return list.ToArray();
+                    }
+                }
+            }
+            catch { }
+            return Array.Empty<string>();
+        }
+
+        public bool IsTrackParamSelected(string machineName, string paramName)
+        {
+            foreach (var e in _selection)
+                if (e.Machine == machineName)
+                    foreach (var p in e.TrackParams) if (p == paramName) return true;
+            return false;
+        }
+
+        /// <summary>The chosen track range for a machine, clamped to [0, trackCount-1]. Defaults to
+        /// track 0 only when the machine is not yet selected.</summary>
+        public void GetTrackRange(string machineName, out int lo, out int hi)
+        {
+            lo = 0; hi = 0;
+            foreach (var e in _selection)
+                if (e.Machine == machineName) { lo = e.TrackLo; hi = e.TrackHi; break; }
+            int tc = GetTrackCount(machineName);
+            int max = tc > 0 ? tc - 1 : 0;
+            if (lo < 0) lo = 0; if (lo > max) lo = max;
+            if (hi < lo) hi = lo; if (hi > max) hi = max;
+        }
+
         public bool IsMachineIncluded(string machineName)
         {
             foreach (var e in _selection) if (e.Machine == machineName) return true;
@@ -505,6 +642,38 @@ namespace WDE.PedalOscData
         public int SelectedParamCount
         {
             get { int n = 0; foreach (var e in _selection) n += e.Params.Length; return n; }
+        }
+
+        /// <summary>Total OSC addresses the current selection emits: global params plus one per
+        /// (track param x track in range) per machine. This is what the receiver sees and what the
+        /// byte meter reflects.</summary>
+        public int SelectedAddressCount
+        {
+            get
+            {
+                int n = 0;
+                foreach (var e in _selection)
+                {
+                    n += e.Params.Length;
+                    if (e.TrackParams.Length > 0 && e.TrackHi >= e.TrackLo)
+                        n += e.TrackParams.Length * (e.TrackHi - e.TrackLo + 1);
+                }
+                return n;
+            }
+        }
+
+        /// <summary>Addresses emitted for one machine (global + track instances), for the list badge.</summary>
+        public int GetSelectedAddressCount(string machineName)
+        {
+            foreach (var e in _selection)
+                if (e.Machine == machineName)
+                {
+                    int n = e.Params.Length;
+                    if (e.TrackParams.Length > 0 && e.TrackHi >= e.TrackLo)
+                        n += e.TrackParams.Length * (e.TrackHi - e.TrackLo + 1);
+                    return n;
+                }
+            return 0;
         }
 
         public string[] GetSelectedParams(string machineName)
@@ -539,6 +708,24 @@ namespace WDE.PedalOscData
                     int suffix = 2;
                     while (!seen.Add(addr)) { name = baseName + "_" + suffix++; addr = ParamPrefix + mName + "/" + name; }
                     addrs.Add(addr);
+                }
+
+                // Track params multiply by the chosen range. No graph here, so the stored range is
+                // used as-is; resolve clamps to live TrackCount, so this can over-count slightly if a
+                // song's track count later shrinks, which only makes the meter conservative.
+                if (e.TrackParams.Length > 0 && e.TrackHi >= e.TrackLo)
+                {
+                    foreach (var pn in e.TrackParams)
+                    {
+                        string baseName = Sanitise(pn);
+                        for (int t = e.TrackLo; t <= e.TrackHi; t++)
+                        {
+                            string name = baseName + "/" + t, addr = ParamPrefix + mName + "/" + name;
+                            int suffix = 2;
+                            while (!seen.Add(addr)) { name = baseName + "_" + suffix++ + "/" + t; addr = ParamPrefix + mName + "/" + name; }
+                            addrs.Add(addr);
+                        }
+                    }
                 }
             }
             PlanChunks(addrs, out int[] chunkBytes, out _);
@@ -582,7 +769,9 @@ namespace WDE.PedalOscData
             if (selected && !has) ps.Add(paramName);
             else if (!selected && has) ps.Remove(paramName);
             else return;
-            cur[idx] = new SelEntry { Machine = machineName, Params = ps.ToArray() };
+            var prev = cur[idx];
+            cur[idx] = new SelEntry { Machine = machineName, Params = ps.ToArray(),
+                                      TrackParams = prev.TrackParams, TrackLo = prev.TrackLo, TrackHi = prev.TrackHi };
             Publish(cur);
         }
 
@@ -593,7 +782,9 @@ namespace WDE.PedalOscData
             if (!selected)
             {
                 if (idx < 0) return;
-                cur[idx] = new SelEntry { Machine = machineName, Params = Array.Empty<string>() };
+                var p0 = cur[idx];
+                cur[idx] = new SelEntry { Machine = machineName, Params = Array.Empty<string>(),
+                                          TrackParams = p0.TrackParams, TrackLo = p0.TrackLo, TrackHi = p0.TrackHi };
                 Publish(cur);
                 return;
             }
@@ -602,7 +793,81 @@ namespace WDE.PedalOscData
             {
                 cur.Add(new SelEntry { Machine = machineName, Params = all });
             }
-            else cur[idx] = new SelEntry { Machine = machineName, Params = all };
+            else
+            {
+                var p0 = cur[idx];
+                cur[idx] = new SelEntry { Machine = machineName, Params = all,
+                                          TrackParams = p0.TrackParams, TrackLo = p0.TrackLo, TrackHi = p0.TrackHi };
+            }
+            Publish(cur);
+        }
+
+        // ── track-param mutators (mirror the global ones, preserving the global selection) ──
+        public void SetTrackParamSelected(string machineName, string paramName, bool selected)
+        {
+            var cur = new List<SelEntry>(_selection);
+            int idx = cur.FindIndex(e => e.Machine == machineName);
+            if (idx < 0)
+            {
+                if (!selected) return;
+                cur.Add(new SelEntry { Machine = machineName, TrackParams = new[] { paramName } });
+                Publish(cur);
+                return;
+            }
+            var prev = cur[idx];
+            var ps = new List<string>(prev.TrackParams);
+            bool has = ps.Contains(paramName);
+            if (selected && !has) ps.Add(paramName);
+            else if (!selected && has) ps.Remove(paramName);
+            else return;
+            cur[idx] = new SelEntry { Machine = machineName, Params = prev.Params,
+                                      TrackParams = ps.ToArray(), TrackLo = prev.TrackLo, TrackHi = prev.TrackHi };
+            Publish(cur);
+        }
+
+        public void SetAllTrackParams(string machineName, bool selected)
+        {
+            var cur = new List<SelEntry>(_selection);
+            int idx = cur.FindIndex(e => e.Machine == machineName);
+            string[] all = selected ? GetTrackParamNames(machineName) : Array.Empty<string>();
+            if (idx < 0)
+            {
+                if (!selected) return;
+                cur.Add(new SelEntry { Machine = machineName, TrackParams = all });
+            }
+            else
+            {
+                var prev = cur[idx];
+                cur[idx] = new SelEntry { Machine = machineName, Params = prev.Params,
+                                          TrackParams = all, TrackLo = prev.TrackLo, TrackHi = prev.TrackHi };
+            }
+            Publish(cur);
+        }
+
+        /// <summary>Set the inclusive track range for a machine, clamped to [0, trackCount-1] with
+        /// lo &lt;= hi. Creates the machine entry if needed so the range can be set before any track
+        /// param is ticked.</summary>
+        public void SetTrackRange(string machineName, int lo, int hi)
+        {
+            int tc = GetTrackCount(machineName);
+            int max = tc > 0 ? tc - 1 : 0;
+            if (lo < 0) lo = 0; if (lo > max) lo = max;
+            if (hi < lo) hi = lo; if (hi > max) hi = max;
+
+            var cur = new List<SelEntry>(_selection);
+            int idx = cur.FindIndex(e => e.Machine == machineName);
+            if (idx < 0)
+            {
+                if (lo == 0 && hi == 0) return;   // default range on an unselected machine: store nothing
+                cur.Add(new SelEntry { Machine = machineName, TrackLo = lo, TrackHi = hi });
+            }
+            else
+            {
+                var prev = cur[idx];
+                if (prev.TrackLo == lo && prev.TrackHi == hi) return;
+                cur[idx] = new SelEntry { Machine = machineName, Params = prev.Params,
+                                          TrackParams = prev.TrackParams, TrackLo = lo, TrackHi = hi };
+            }
             Publish(cur);
         }
 
@@ -619,7 +884,9 @@ namespace WDE.PedalOscData
         // ==================================================================
         public class StateData
         {
-            public const byte CurrentVersion = 1;
+            // v1: machine + global param names. v2: adds, per entry, track param names and the
+            // inclusive track range. v1 songs load fine (track fields default empty / track 0).
+            public const byte CurrentVersion = 2;
             public byte Version = CurrentVersion;
             public byte[]? Data;
         }
@@ -638,6 +905,11 @@ namespace WDE.PedalOscData
                     w.Write(e.Machine ?? "");
                     w.Write(e.Params.Length);
                     foreach (var p in e.Params) w.Write(p ?? "");
+                    // v2: track-group params and the inclusive track range.
+                    w.Write(e.TrackParams.Length);
+                    foreach (var p in e.TrackParams) w.Write(p ?? "");
+                    w.Write(e.TrackLo);
+                    w.Write(e.TrackHi);
                 }
                 return new StateData { Data = ms.ToArray() };
             }
@@ -662,7 +934,18 @@ namespace WDE.PedalOscData
                     int pc = r.ReadInt32();
                     var ps = new string[pc];
                     for (int p = 0; p < pc; p++) ps[p] = r.ReadString();
-                    list.Add(new SelEntry { Machine = mn, Params = ps });
+
+                    string[] tps = Array.Empty<string>();
+                    int tlo = 0, thi = 0;
+                    if (version >= 2)
+                    {
+                        int tc = r.ReadInt32();
+                        tps = new string[tc];
+                        for (int p = 0; p < tc; p++) tps[p] = r.ReadString();
+                        tlo = r.ReadInt32();
+                        thi = r.ReadInt32();
+                    }
+                    list.Add(new SelEntry { Machine = mn, Params = ps, TrackParams = tps, TrackLo = tlo, TrackHi = thi });
                 }
                 _selection = list.ToArray();
                 _selectionEpoch++;                          // trigger a resolve on the sender thread
